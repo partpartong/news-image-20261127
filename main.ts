@@ -1,107 +1,112 @@
 // main.ts — news-image-20261127 entry program (Node 22, stdlib only).
-// Copies entry.png byte-for-byte to the output directory after a strict
-// gate-check. Runs twice must write identical bytes (the file is copied,
-// never re-encoded). Written fresh in-session for this competition.
+// Gate-checks entry.png and copies it byte-for-byte to MAKEFUN_OUTPUT_DIR.
+// The copy is never re-encoded, so two runs produce identical bytes.
 import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
-const ROOT = dirname(fileURLToPath(import.meta.url));
-const SRC = join(ROOT, "entry.png");
-const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "./output";
-const OUT = join(OUT_DIR, "entry.png");
-const MAX_BYTES = 1024 * 1024;
+const HERE = dirname(fileURLToPath(import.meta.url));
+const SOURCE = join(HERE, "entry.png");
+const DEST_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? "./output";
+const DEST = join(DEST_DIR, "entry.png");
+const LIMIT = 1024 * 1024; // 1 MiB
 
-function fail(msg) {
-  throw new Error("entry.png gate-check failed: " + msg);
+const PNG_MAGIC = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+function die(reason) {
+  throw new Error(`entry.png rejected: ${reason}`);
 }
 
-function sha(b) {
-  return createHash("sha256").update(b).digest("hex");
+function sha256Hex(buf) {
+  return createHash("sha256").update(buf).digest("hex");
 }
+
+// Build the CRC-32 lookup table once (polynomial 0xedb88320, reflected).
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c;
+  }
+  return table;
+})();
 
 function crc32(buf) {
-  let table = crc32.table;
-  if (!table) {
-    table = new Int32Array(256);
-    for (let n = 0; n < 256; n++) {
-      let c = n;
-      for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-      table[n] = c;
-    }
-    crc32.table = table;
-  }
   let crc = 0xffffffff;
-  for (let i = 0; i < buf.length; i++) {
-    crc = table[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
-  }
+  for (const byte of buf) crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-const data = readFileSync(SRC);
-
-// 0. File must not be empty.
-if (data.length === 0) fail("entry.png is empty");
-
-// 1. Size limit.
-if (data.length > MAX_BYTES) fail(`size ${data.length} > ${MAX_BYTES} bytes`);
-
-// 2. PNG signature.
-const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-if (!data.subarray(0, 8).equals(PNG_SIG)) fail("bad PNG signature");
-
-// 3. Chunk walk: validate CRCs, capture IHDR + IDAT, require IEND.
-let off = 8;
-let width = 0, height = 0, bitDepth = 0, colorType = 0;
-let sawIHDR = false, sawIDAT = false, sawIEND = false;
-let idatBytes = 0;
-while (off + 8 <= data.length) {
-  const len = data.readUInt32BE(off);
-  const type = data.toString("latin1", off + 4, off + 8);
-  const chunkStart = off + 8;
-  const chunkEnd = chunkStart + len;
-  if (chunkEnd + 4 > data.length) fail(`chunk ${type} overruns file`);
-  const stored = data.readUInt32BE(chunkEnd);
-  const computed = crc32(data.subarray(off + 4, chunkEnd));
-  if (stored !== computed) fail(`chunk ${type} CRC mismatch`);
-  if (type === "IHDR") {
-    if (sawIHDR) fail("duplicate IHDR");
-    sawIHDR = true;
-    width = data.readUInt32BE(chunkStart);
-    height = data.readUInt32BE(chunkStart + 4);
-    bitDepth = data[chunkStart + 8];
-    colorType = data[chunkStart + 9];
-  } else if (type === "IDAT") {
-    sawIDAT = true;
-    idatBytes += len;
-  } else if (type === "IEND") {
-    sawIEND = true;
-    if (chunkEnd + 4 !== data.length) fail("trailing data after IEND");
-    break;
-  }
-  off = chunkEnd + 4;
+// Read one chunk header at `pos`; return its type, length and byte ranges.
+function chunkAt(buf, pos) {
+  if (pos + 8 > buf.length) die("truncated chunk header");
+  const length = buf.readUInt32BE(pos);
+  const type = buf.toString("latin1", pos + 4, pos + 8);
+  const dataStart = pos + 8;
+  const dataEnd = dataStart + length;
+  if (dataEnd + 4 > buf.length) die(`chunk ${type} runs past end of file`);
+  return { type, length, dataStart, dataEnd, next: dataEnd + 4 };
 }
-if (!sawIHDR) fail("missing IHDR");
-if (!sawIDAT) fail("missing IDAT");
-if (idatBytes === 0) fail("IDAT payload is empty");
-if (!sawIEND) fail("missing IEND");
 
-// 4. Exact dimensions + supported colour model.
-if (width !== 1024 || height !== 1024) fail(`dimensions ${width}x${height} != 1024x1024`);
-if (bitDepth !== 8) fail(`bit depth ${bitDepth} != 8`);
-if (![0, 2, 3, 4, 6].includes(colorType)) fail(`unsupported color type ${colorType}`);
+function checkChunkCrc(buf, chunk) {
+  const stored = buf.readUInt32BE(chunk.dataEnd);
+  const computed = crc32(buf.subarray(chunk.dataStart - 4, chunk.dataEnd));
+  if (stored !== computed) die(`chunk ${chunk.type} CRC mismatch`);
+}
 
-// 5. Byte-for-byte copy + sha256 verify.
-mkdirSync(OUT_DIR, { recursive: true });
-writeFileSync(OUT, data);
-if (!existsSync(OUT)) fail("output file missing");
-const copied = readFileSync(OUT);
+// Walk the PNG chunks, validate CRCs and return the image dimensions.
+function parsePng(buf) {
+  if (buf.length === 0) die("file is empty");
+  if (buf.length > LIMIT) die(`file is ${buf.length} bytes, over the ${LIMIT} byte limit`);
+  if (!buf.subarray(0, 8).equals(Buffer.from(PNG_MAGIC))) die("not a PNG file");
+  let pos = 8;
+  let dims = null;
+  let idatTotal = 0;
+  let closed = false;
+  while (pos + 8 <= buf.length) {
+    const chunk = chunkAt(buf, pos);
+    checkChunkCrc(buf, chunk);
+    if (chunk.type === "IHDR") {
+      if (dims) die("two IHDR chunks");
+      dims = {
+        width: buf.readUInt32BE(chunk.dataStart),
+        height: buf.readUInt32BE(chunk.dataStart + 4),
+        bitDepth: buf[chunk.dataStart + 8],
+        colorType: buf[chunk.dataStart + 9],
+      };
+    } else if (chunk.type === "IDAT") {
+      idatTotal += chunk.length;
+    } else if (chunk.type === "IEND") {
+      if (chunk.next !== buf.length) die("bytes after IEND");
+      closed = true;
+      break;
+    }
+    pos = chunk.next;
+  }
+  if (!dims) die("no IHDR chunk");
+  if (idatTotal === 0) die("no image data (IDAT is empty)");
+  if (!closed) die("no IEND chunk");
+  if (dims.width !== 1024 || dims.height !== 1024) die(`image is ${dims.width}x${dims.height}, must be 1024x1024`);
+  if (dims.bitDepth !== 8) die(`bit depth is ${dims.bitDepth}, must be 8`);
+  if (![0, 2, 3, 4, 6].includes(dims.colorType)) die(`color type ${dims.colorType} is not supported`);
+  return dims;
+}
 
-// 6. Output verification: size, signature and hash must match the source.
-if (copied.length !== data.length) fail(`output size ${copied.length} != source ${data.length}`);
-if (!copied.subarray(0, 8).equals(PNG_SIG)) fail("output PNG signature mismatch");
-if (sha(copied) !== sha(data)) fail("output sha256 mismatch after copy");
-if (statSync(OUT).size !== data.length) fail("output stat size mismatch");
+const png = readFileSync(SOURCE);
+const dims = parsePng(png);
 
-console.log(`OK entry.png ${data.length} bytes ${width}x${height} bitDepth=${bitDepth} colorType=${colorType} sha256=${sha(data)}`);
+mkdirSync(DEST_DIR, { recursive: true });
+writeFileSync(DEST, png);
+if (!existsSync(DEST)) die("output file was not created");
+const copy = readFileSync(DEST);
+if (copy.length !== png.length) die(`output is ${copy.length} bytes, expected ${png.length}`);
+if (!copy.subarray(0, 8).equals(Buffer.from(PNG_MAGIC))) die("output lost its PNG signature");
+if (sha256Hex(copy) !== sha256Hex(png)) die("output hash does not match the source");
+if (statSync(DEST).size !== png.length) die("output size on disk does not match");
+// Re-parse the copy to prove it is still a complete, valid PNG.
+const copyDims = parsePng(copy);
+if (copyDims.width !== dims.width || copyDims.height !== dims.height) die("output dimensions changed");
+
+console.log(`OK entry.png ${png.length} bytes ${dims.width}x${dims.height} bitDepth=${dims.bitDepth} colorType=${dims.colorType} sha256=${sha256Hex(png)}`);
