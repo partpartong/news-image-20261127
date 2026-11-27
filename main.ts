@@ -2,7 +2,7 @@
 // Copies entry.png byte-for-byte to the output directory after a strict
 // gate-check. Runs twice must write identical bytes (the file is copied,
 // never re-encoded). Written fresh in-session for this competition.
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
@@ -15,6 +15,10 @@ const MAX_BYTES = 1024 * 1024;
 
 function fail(msg) {
   throw new Error("entry.png gate-check failed: " + msg);
+}
+
+function sha(b) {
+  return createHash("sha256").update(b).digest("hex");
 }
 
 function crc32(buf) {
@@ -36,6 +40,9 @@ function crc32(buf) {
 }
 
 const data = readFileSync(SRC);
+
+// 0. File must not be empty.
+if (data.length === 0) fail("entry.png is empty");
 
 // 1. Size limit.
 if (data.length > MAX_BYTES) fail(`size ${data.length} > ${MAX_BYTES} bytes`);
@@ -88,9 +95,13 @@ if (![0, 2, 3, 4, 6].includes(colorType)) fail(`unsupported color type ${colorTy
 // 5. Byte-for-byte copy + sha256 verify.
 mkdirSync(OUT_DIR, { recursive: true });
 writeFileSync(OUT, data);
-const copied = readFileSync(OUT);
-const sha = (b) => createHash("sha256").update(b).digest("hex");
-if (sha(copied) !== sha(data)) fail("output sha256 mismatch after copy");
 if (!existsSync(OUT)) fail("output file missing");
+const copied = readFileSync(OUT);
 
-console.log(`OK entry.png ${data.length} bytes 1024x1024 sha256=${sha(data)}`);
+// 6. Output verification: size, signature and hash must match the source.
+if (copied.length !== data.length) fail(`output size ${copied.length} != source ${data.length}`);
+if (!copied.subarray(0, 8).equals(PNG_SIG)) fail("output PNG signature mismatch");
+if (sha(copied) !== sha(data)) fail("output sha256 mismatch after copy");
+if (statSync(OUT).size !== data.length) fail("output stat size mismatch");
+
+console.log(`OK entry.png ${data.length} bytes ${width}x${height} bitDepth=${bitDepth} colorType=${colorType} sha256=${sha(data)}`);
